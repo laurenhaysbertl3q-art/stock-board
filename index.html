@@ -349,7 +349,10 @@ function fetchTimeout(url, ms){
   function once(){
     var ctl = new AbortController();
     var t = setTimeout(function(){ ctl.abort(); }, ms||7000);
-    return fetch(url, {signal:ctl.signal, cache:"no-store"}).finally(function(){ clearTimeout(t); });
+    /* no-referrer 不能去掉：2026-12-21 实测，东财快讯(np-weblist)带外站 Referer 会被它的
+       WAF 回 567 拦截页，github.io 线上版新闻就是这么卡住的；不带 Referer 它正常回 JSON，
+       且接口本身声明 Access-Control-Allow-Origin:*。所有公开接口统一不带。 */
+    return fetch(url, {signal:ctl.signal, cache:"no-store", referrerPolicy:"no-referrer"}).finally(function(){ clearTimeout(t); });
   }
   // 公开接口偶尔断一下，自动再试一次，长辈不用自己点刷新
   return once().catch(function(){ return new Promise(function(r){ setTimeout(r, 500); }).then(once); });
@@ -528,6 +531,7 @@ function searchStocks(q){
       finish(null, items.slice(0, 20));
     };
     sc.onerror = function(){ finish(new Error("连不上")); };
+    sc.referrerPolicy = "no-referrer";
     sc.src = "https://smartbox.gtimg.cn/s3/?v=2&q=" + encodeURIComponent(q) + "&t=all&_=" + Date.now();
     document.head.appendChild(sc);
   });
@@ -584,27 +588,92 @@ function fetchMetalTrends(m, ndays){
   });
 }
 
-/* 新闻：东方财富 7×24 快讯（np-weblist，跨域放行，2026-12-21 实测通；条目自带关联股票代码） */
-function fetchNews(){
-  function col(c, n){
-    var url = "https://np-weblist.eastmoney.com/comm/web/getFastNewsList?client=web&biz=web_724&fastColumn=" +
+/* 新闻：主源东方财富 7×24 快讯，备用新浪财经 7×24（JSONP）。条目都自带关联股票代码。
+   2026-12-21 用 github.io 的 Origin 逐个实测：东财 np-weblist / np-listapi 不带 Referer 正常
+   且放行跨域；新浪 zhibo 不给跨域头但支持 callback；同花顺 403、财联社旧接口 404，没用。 */
+function fetchNewsEM(){
+  function col(host, c, n){
+    var url = "https://" + host + "/comm/web/getFastNewsList?client=web&biz=web_724&fastColumn=" +
               c + "&sortEnd=&pageSize=" + n + "&req_trace=" + Date.now();
-    return fetchTimeout(url, 9000).then(function(r){ return r.json(); })
-      .then(function(j){ return (j && j.data && j.data.fastNewsList) || []; })
-      .catch(function(){ return []; });
+    return fetchTimeout(url, 9000).then(function(r){ if (!r.ok) throw new Error(r.status); return r.json(); })
+      .then(function(j){ return (j && j.data && j.data.fastNewsList) || []; });
   }
-  return Promise.all([col(102, 60), col(103, 60), col(106, 60)]).then(function(rs){
-    var seen = {}, all = [];
-    rs[0].concat(rs[1], rs[2]).forEach(function(x){
-      if (!x.code || seen[x.code]) return;
-      seen[x.code] = 1;
-      all.push({code:x.code, title:x.title, summary:x.summary||"", time:x.showTime||"",
-                stocks:x.stockList||[]});
+  function via(host){
+    return Promise.all([102,103,106].map(function(c){
+      return col(host, c, 60).catch(function(){ return []; });
+    })).then(function(rs){
+      var seen = {}, all = [];
+      rs[0].concat(rs[1], rs[2]).forEach(function(x){
+        if (!x.code || seen[x.code] || !x.title) return;
+        seen[x.code] = 1;
+        all.push({code:x.code, title:x.title, summary:x.summary||"", time:x.showTime||"",
+                  stocks:x.stockList||[], src:"东方财富",
+                  url:"https://finance.eastmoney.com/a/" + encodeURIComponent(x.code) + ".html"});
+      });
+      if (!all.length) throw new Error("快讯没拉到");
+      return all;
     });
-    if (!all.length) throw new Error("快讯没拉到");
-    all.sort(function(a,b){ return a.time < b.time ? 1 : -1; });
-    return all.slice(0, 140);
+  }
+  return via("np-weblist.eastmoney.com").catch(function(){ return via("np-listapi.eastmoney.com"); });
+}
+var jsonpSeq = 0;
+function jsonp(url, ms){
+  return new Promise(function(resolve, reject){
+    var name = "jp" + (++jsonpSeq) + "_" + Date.now(), done = false;
+    var sc = document.createElement("script");
+    var timer = setTimeout(function(){ finish(new Error("超时")); }, ms || 9000);
+    function finish(err, val){
+      if (done) return; done = true; clearTimeout(timer);
+      delete window[name];
+      if (sc.parentNode) sc.parentNode.removeChild(sc);
+      err ? reject(err) : resolve(val);
+    }
+    window[name] = function(d){ finish(null, d); };
+    sc.onerror = function(){ finish(new Error("连不上")); };
+    sc.referrerPolicy = "no-referrer";
+    sc.src = url + (url.indexOf("?")>=0 ? "&" : "?") + "callback=" + name + "&_=" + Date.now();
+    document.head.appendChild(sc);
   });
+}
+function fetchNewsSina(){
+  /* 一页固定 10 条，拉前 5 页够看半天；某一页掉了不影响其他页 */
+  return Promise.all([1,2,3,4,5].map(function(p){
+    return jsonp("https://zhibo.sina.com.cn/api/zhibo/feed?zhibo_id=152&tag_id=0&dire=f&dpc=1&pagesize=20&page=" + p + "&type=0")
+      .then(function(j){
+        return (j && j.result && j.result.data && j.result.data.feed && j.result.data.feed.list) || [];
+      }).catch(function(){ return []; });
+  })).then(function(rs){
+    var seen = {}, all = [];
+    rs.forEach(function(list){ list.forEach(function(x){
+      if (!x.id || seen[x.id]) return;
+      seen[x.id] = 1;
+      var text = String(x.rich_text || "").replace(/<[^>]*>/g, "").replace(/&nbsp;/g, " ").trim();
+      if (!text) return;
+      var m = text.match(/^【([^】]{4,80})】/);
+      var ext = x.ext;
+      if (typeof ext === "string") { try { ext = JSON.parse(ext); } catch(e){ ext = null; } }
+      var stocks = [];
+      ((ext && ext.stocks) || []).forEach(function(s){
+        var mm = /^(sh|sz|bj)(\d{6})$/.exec(s.symbol || "");
+        if (mm) stocks.push((mm[1]==="sh" ? "1" : "0") + "." + mm[2]);
+      });
+      all.push({code:"sina" + x.id,
+                title: m ? m[1] : (text.length > 60 ? text.slice(0,60) + "…" : text),
+                summary: text, time: x.create_time || "", stocks: stocks, src:"新浪财经",
+                url: /^https:\/\//.test((ext && ext.docurl) || x.docurl || "") ? ((ext && ext.docurl) || x.docurl) : ""});
+    }); });
+    if (!all.length) throw new Error("快讯没拉到");
+    return all;
+  });
+}
+function fetchNews(){
+  return fetchNewsEM()
+    .catch(function(){ return fetchNewsSina(); })
+    .then(function(all){
+      all.sort(function(a,b){ return a.time < b.time ? 1 : -1; });
+      state.newsSource = all[0].src;
+      return all.slice(0, 140);
+    });
 }
 var METAL_WORDS = /黄金|金价|白银|银价|贵金属|铂金|钯金|伦敦金|伦敦银|现货金|现货银|金银|沪金|沪银|COMEX|避险/;
 function newsTags(x){
@@ -645,7 +714,7 @@ function renderStatus(){
   if (state.lastDataTime) bits.push(fmtDataTime(state.lastDataTime));
   if (st.open) bits.push("每15秒自动刷新");
   $("#status-time").textContent = bits.join(" · ") || (state.err ? "行情没连上，点刷新再试" : "正在连行情…");
-  var src = state.tab==="news" ? "快讯来源：东方财富 7×24 快讯"
+  var src = state.tab==="news" ? "快讯来源：" + esc(state.newsSource || "东方财富") + " 7×24 快讯"
     : (state.tab==="metal" || state.view==="metal") ? "贵金属来源：东方财富、腾讯财经公开接口，可能延迟数秒到十几秒"
     : "行情来源：" + esc(state.source) + "公开接口，盘中可能延迟数秒到十几秒";
   $("#foot").innerHTML = src + "<br>仅供看盘参考，不构成投资建议";
@@ -929,7 +998,7 @@ return seg + '<div class="empty">' + (state.newsMode==="mine"
 }
 return seg + '<div class="list">' + items.map(function(i){
 var x = i.x, open =!!state.newsOpen[x.code];
-var sum = x.summary.replace(/^]*】/, "");
+var sum = x.summary.replace(/^【[^】]*】/, "") || x.summary;
 return '<div class="news-item">' +
 '<div class="tm"><span class="num">' + esc(newsTime(x.time)) + '</span>' +
 (i.t.mine? '<span class="tag">自选 · ' + esc(i.t.mine.n) + '</span>': '') +
@@ -938,10 +1007,10 @@ return '<div class="news-item">' +
 '<div class="tt">' + esc(x.title) + '</div>' +
 (open? '': '<div class="more">点标题看内容 ›</div>') + '</button>' +
 (open? '<div class="sm">' + esc(sum) + '</div>' +
-'<a class="news-link" href="https://finance.eastmoney.com/a/' + encodeURIComponent(x.code) + '.html" target="_blank" rel="noopener">看原文（东方财富）›</a>': '') +
+(x.url? '<a class="news-link" href="' + esc(x.url) + '" target="_blank" rel="noopener noreferrer">看原文（' + esc(x.src || "东方财富") + '）›</a>': ''): '') +
 '</div>';
 }).join("") + '</div>' +
-'<p class="note">东方财富 7×24 快讯，按时间排，新的在上面；「我的股票」按快讯关联的股票代码和您的自选对，「贵金属」按标题和内容里的金银关键词分，偶尔会漏一两条。新闻只转述，不给买卖建议。</p>';
+'<p class="note">' + esc(state.newsSource || "东方财富") + ' 7×24 快讯，按时间排，新的在上面；「我的股票」按快讯关联的股票代码和您的自选对，「贵金属」按标题和内容里的金银关键词分，偶尔会漏一两条。新闻只转述，不给买卖建议。</p>';
 }
 
 function renderHolding(){
